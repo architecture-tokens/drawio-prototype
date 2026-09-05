@@ -290,6 +290,7 @@ const CROSS_LAYER_IDS = [
   'DIRECTION_GEOMETRY_CONFLICT',
   'CENSUS_MISMATCH',
   'RELATIONSHIP_ATTACHMENT_NOT_RENDERED',
+  'RELATIONSHIP_ENDPOINT_BINDING',
 ];
 
 async function runJson(args: string[]) {
@@ -309,10 +310,17 @@ const MINIMAL_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 10
 </svg>
 `;
 
+const ENDPOINT_BOUND_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 100" width="240" height="100">
+  <rect x="10" y="30" width="50" height="40" stroke="#000" data-component="source"/>
+  <rect x="180" y="30" width="50" height="40" stroke="#000" data-component="target"/>
+  <g data-relationship="source-target"><path d="M60 50 H180" marker-end="url(#arrow)"/></g>
+</svg>
+`;
+
 describe('tools/rules-lint.mjs cross-layer checks', () => {
   const example1 = path.join(showcaseDir, '1-cloud-web-app');
 
-  it('exits 0 on the full example-1 cross-layer invocation and all six cross-layer checks PASS', async () => {
+  it('keeps the established example-1 cross-layer checks green but reports its missing relationship endpoint bindings', async () => {
     const { result, reports } = await runJson([
       path.join(example1, 'final.svg'),
       '--model',
@@ -324,7 +332,7 @@ describe('tools/rules-lint.mjs cross-layer checks', () => {
       '--layout',
       path.join(example1, 'layout.json'),
     ]);
-    expect(result.exitCode).toBe(0);
+    expect(result.exitCode).toBe(1);
     expect(reports).toHaveLength(1);
     for (const id of [
       'UNKNOWN_ICON_SYMBOL',
@@ -338,9 +346,15 @@ describe('tools/rules-lint.mjs cross-layer checks', () => {
       expect(check, `${id} should be present in the report`).toBeDefined();
       expect(check?.status, `${id}: ${check?.message}`).toBe('PASS');
     }
+    expect(reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_BINDING')).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/RELATIONSHIP_NOT_RENDERED/),
+      }),
+    );
   });
 
-  it('exits 0 under --full on example 1 (all four inputs present, no NOT-CHECKABLE cross-layer check)', async () => {
+  it('blocks example 1 under --full until every model relationship has endpoint-binding metadata', async () => {
     const { result, reports } = await runJson([
       path.join(example1, 'final.svg'),
       '--full',
@@ -353,14 +367,16 @@ describe('tools/rules-lint.mjs cross-layer checks', () => {
       '--layout',
       path.join(example1, 'layout.json'),
     ]);
-    expect(result.exitCode).toBe(0);
-    expect(reports[0].summary.FAIL).toBe(0);
+    expect(result.exitCode).toBe(1);
+    expect(reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_BINDING')?.status).toBe(
+      'FAIL',
+    );
   });
 
   // The reproduce-mode view (view-reproduce.yaml / layout-reproduce.json /
   // final-reproduce.svg) shares model.yaml and census.yaml with the restyle
   // view above -- one model, two views, per README.md "Conversion modes".
-  it('exits 0 under --full on example 1 REPRODUCE mode (final-reproduce.svg / view-reproduce.yaml / layout-reproduce.json)', async () => {
+  it('still validates reproduce-mode route geometry while --full blocks its missing endpoint bindings', async () => {
     const { result, reports } = await runJson([
       path.join(example1, 'final-reproduce.svg'),
       '--full',
@@ -373,8 +389,10 @@ describe('tools/rules-lint.mjs cross-layer checks', () => {
       '--layout',
       path.join(example1, 'layout-reproduce.json'),
     ]);
-    expect(result.exitCode).toBe(0);
-    expect(reports[0].summary.FAIL).toBe(0);
+    expect(result.exitCode).toBe(1);
+    expect(reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_BINDING')?.status).toBe(
+      'FAIL',
+    );
     const corners = reports[0].checks.find((c) => c.id === '3a');
     expect(corners?.status).toBe('PASS');
     expect(corners?.message).toMatch(/18 rounded connector.*21 bend/);
@@ -399,7 +417,7 @@ describe('tools/rules-lint.mjs cross-layer checks', () => {
     expect(userCdnGroup).toContain(`74.5,${routeY}`);
   });
 
-  it('treats an iconless view as a decisive --full PASS for both attachment checks', async () => {
+  it('keeps attachment checks decisive for an iconless view even while full endpoint binding blocks it', async () => {
     const example2 = path.join(showcaseDir, '2-cicd-flow');
     const { result, reports } = await runJson([
       path.join(example2, 'final-reproduce.svg'),
@@ -413,7 +431,7 @@ describe('tools/rules-lint.mjs cross-layer checks', () => {
       '--layout',
       path.join(example2, 'layout-reproduce.json'),
     ]);
-    expect(result.exitCode).toBe(0);
+    expect(result.exitCode).toBe(1);
     for (const id of ['UNKNOWN_ICON_SYMBOL', 'RELATIONSHIP_ATTACHMENT_NOT_RENDERED']) {
       const check = reports[0].checks.find((c) => c.id === id);
       expect(check?.status, `${id}: ${check?.message}`).toBe('PASS');
@@ -421,9 +439,14 @@ describe('tools/rules-lint.mjs cross-layer checks', () => {
     }
   });
 
-  it.each(['2-cicd-flow', '3-microservices-c4', '4-kubernetes', '5-event-pipeline'])(
-    'keeps showcase reproduce artifact %s green under the complete cross-layer gate',
-    async (name) => {
+  it.each([
+    ['2-cicd-flow', 'FAIL', 1],
+    ['3-microservices-c4', 'PASS', 1],
+    ['4-kubernetes', 'PASS', 1],
+    ['5-event-pipeline', 'FAIL', 1],
+  ])(
+    '%s reproduce artifact: endpoint binding %s; full exit %i',
+    async (name, expectedEndpointStatus, expectedExitCode) => {
       const dir = path.join(showcaseDir, name);
       const { result, reports } = await runJson([
         path.join(dir, 'final-reproduce.svg'),
@@ -437,12 +460,24 @@ describe('tools/rules-lint.mjs cross-layer checks', () => {
         '--layout',
         path.join(dir, 'layout-reproduce.json'),
       ]);
-      expect(result.exitCode).toBe(0);
-      expect(reports[0].summary.FAIL).toBe(0);
+      expect(result.exitCode).toBe(expectedExitCode);
       expect(reports[0].summary.WARN).toBe(0);
       for (const id of CROSS_LAYER_IDS) {
         const check = reports[0].checks.find((c) => c.id === id);
-        expect(check?.status, `${name} ${id}: ${check?.message}`).toBe('PASS');
+        expect(check?.status, `${name} ${id}: ${check?.message}`).toBe(
+          id === 'RELATIONSHIP_ENDPOINT_BINDING' ? expectedEndpointStatus : 'PASS',
+        );
+      }
+      if (name === '3-microservices-c4') {
+        const clearance = reports[0].checks.find((c) => c.id === 'CONNECTOR_COMPONENT_CLEARANCE');
+        expect(clearance).toEqual(
+          expect.objectContaining({
+            status: 'FAIL',
+            message: expect.stringMatching(
+              /customer-web_app.*internet_banking.*clearance=0.*required=24/,
+            ),
+          }),
+        );
       }
     },
   );
@@ -464,6 +499,523 @@ describe('tools/rules-lint.mjs cross-layer checks', () => {
     expect(check?.message).toMatch(/UNKNOWN_ICON_SYMBOL/);
   });
 
+  it.each([
+    ['accepts', 'common:visual.parallelogram', '20,0 120,0 100,80 0,80', 'PASS'],
+    ['rejects a mirrored', 'common:visual.parallelogram', '0,0 100,0 120,80 20,80', 'FAIL'],
+    ['rejects an unresolved', 'common:unresolved-shape', '20,0 120,0 100,80 0,80', 'FAIL'],
+  ])(
+    '%s a rendered component token binding against the model',
+    async (_name, renderedToken, polygonPoints, expected) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-token-binding-'));
+      const svgPath = path.join(dir, 'final.svg');
+      const modelPath = path.join(dir, 'model.yaml');
+      fs.writeFileSync(
+        svgPath,
+        `<svg viewBox="0 0 120 80"><g data-component="worker" data-architecture-token="${renderedToken}" data-svg-ref="common.parallelogram.svg#parallelogram"><polygon points="${polygonPoints}"/></g></svg>`,
+      );
+      fs.writeFileSync(
+        modelPath,
+        'components:\n  - id: worker\n    type: core:component.process\n    tokens: [{ token: common:visual.parallelogram }]\nrelationships: []\n',
+      );
+
+      const { reports } = await runJson([svgPath, '--model', modelPath]);
+      expect(reports[0].checks.find((c) => c.id === 'RENDERED_TOKEN_BINDING')).toEqual(
+        expect.objectContaining({ status: expected }),
+      );
+    },
+  );
+
+  it.each([
+    [
+      'PASS outside/left',
+      'outside',
+      'left',
+      'regular',
+      '<rect data-annotation-bounds="true" x="24" y="45" width="20" height="10" fill="transparent"/><text x="28" y="50">metadata</text>',
+      'PASS',
+    ],
+    [
+      'PASS outside/right',
+      'outside',
+      'right',
+      'compact',
+      '<rect data-annotation-bounds="true" x="116" y="45" width="20" height="10" fill="transparent"/><text x="120" y="50">table</text>',
+      'PASS',
+    ],
+    [
+      'PASS inside/bottom',
+      'inside',
+      'bottom',
+      'compact',
+      '<rect data-annotation-bounds="true" x="60" y="74" width="20" height="10" fill="transparent"/><text x="64" y="79">metadata</text>',
+      'PASS',
+    ],
+    [
+      'PASS outside/bottom-left',
+      'outside',
+      'bottom-left',
+      'regular',
+      '<rect data-annotation-bounds="true" x="60" y="108" width="20" height="10" fill="transparent"/>',
+      'PASS',
+    ],
+    [
+      'FAILs bottom-left alignment',
+      'outside',
+      'bottom-left',
+      'regular',
+      '<rect data-annotation-bounds="true" x="64" y="108" width="20" height="10" fill="transparent"/>',
+      'FAIL',
+    ],
+    [
+      'FAILs non-preferred region',
+      'inside',
+      'left',
+      'regular',
+      '<rect data-annotation-bounds="true" x="24" y="45" width="20" height="10" fill="transparent"/>',
+      'FAIL',
+    ],
+    [
+      'FAILs wrong gap',
+      'outside',
+      'left',
+      'regular',
+      '<rect data-annotation-bounds="true" x="30" y="45" width="20" height="10" fill="transparent"/>',
+      'FAIL',
+    ],
+    [
+      'FAILs transformed bounds geometry',
+      'outside',
+      'left',
+      'regular',
+      '<g transform="translate(4 0)"><rect data-annotation-bounds="true" x="24" y="45" width="20" height="10" fill="transparent"/></g>',
+      'FAIL',
+    ],
+    [
+      'FAILs bounds outside the SVG viewBox',
+      'outside',
+      'left',
+      'regular',
+      '<rect data-annotation-bounds="true" x="-4" y="45" width="20" height="10" fill="transparent"/>',
+      'FAIL',
+    ],
+  ])(
+    'component annotation placement %s',
+    async (_name, region, anchor, gap, contents, expected) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-annotation-component-'));
+      const svgPath = path.join(dir, 'final.svg');
+      const modelPath = path.join(dir, 'model.yaml');
+      fs.writeFileSync(
+        svgPath,
+        `<svg><g transform="translate(0 0)"><rect data-component="owner" x="60" y="40" width="48" height="52" stroke="#000"/></g><g transform="translate(0 0)" data-annotation="note" data-annotation-owner-kind="component" data-annotation-owner-id="owner" data-annotation-resolved-region="${region}" data-annotation-resolved-anchor="${anchor}" data-annotation-resolved-gap="${gap}">${contents}</g></svg>`,
+      );
+      fs.writeFileSync(
+        modelPath,
+        'components:\n  - id: owner\nrelationships: []\nannotations:\n  - id: note\n    owner: { kind: component, id: owner }\n    content: { type: text, text: metadata }\n    placement: { region: outside, anchor: left, gap: regular, fallbacks: [{ region: outside, anchor: right, gap: compact }, { region: inside, anchor: bottom, gap: compact }, { region: outside, anchor: bottom-left, gap: regular }] }\n',
+      );
+      const { reports } = await runJson([svgPath, '--model', modelPath]);
+      expect(reports[0].checks.find((c) => c.id === 'ANNOTATION_OWNERSHIP_PLACEMENT')).toEqual(
+        expect.objectContaining({ status: expected }),
+      );
+    },
+  );
+
+  it.each([
+    ['rejects a mismatched colour', '#654321', '18px', 'FAIL'],
+    ['rejects stale typography', '#123456', '16px', 'FAIL'],
+    ['accepts the shared style', '#123456', '18px', 'PASS'],
+  ])(
+    '%s a relationship ordinal marker background that does not inherit the effective owner stroke',
+    async (_name, markerFill, fontSize, expected) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-ordinal-color-rel-'));
+      const svgPath = path.join(dir, 'final.svg');
+      const modelPath = path.join(dir, 'model.yaml');
+      fs.writeFileSync(
+        svgPath,
+        `<svg viewBox="0 0 240 100"><g color="#123456" data-relationship="source-target"><path d="M60 50 H180" style="stroke: currentColor"/></g><g data-annotation="note" data-annotation-owner-kind="relationship" data-annotation-owner-id="source-target"><g data-architecture-token="common:ordinal-marker" data-ordinal="1"><circle cx="14" cy="14" r="14" style="fill: ${markerFill}"/><text x="14" y="14" text-anchor="middle" dominant-baseline="central" fill="#f8fafc" style="font-family:'SF Compact Rounded','.SF Compact Rounded',ui-rounded,sans-serif;font-size:${fontSize};font-weight:600">1</text></g></g></svg>`,
+      );
+      fs.writeFileSync(
+        modelPath,
+        'components: []\nrelationships:\n  - { id: source-target, from: source, to: target }\nannotations:\n  - id: note\n    owner: { kind: relationship, id: source-target }\n    content: { type: ordinal-label, ordinal: 1, label: Build }\n    placement: { anchor: middle, side: above, gap: regular }\n',
+      );
+
+      const { reports } = await runJson([svgPath, '--model', modelPath]);
+      expect(reports[0].checks.find((c) => c.id === 'ORDINAL_MARKER_OWNER_COLOR')).toEqual(
+        expect.objectContaining({ status: expected }),
+      );
+    },
+  );
+
+  it.each([
+    ['rejects a mismatched background', '#ffffff', '#155e75', 'FAIL'],
+    ['rejects an unreadable foreground', '#ecfeff', '#ffffff', 'FAIL'],
+    ['accepts inherited owner colours', '#ecfeff', '#155e75', 'PASS'],
+  ])('%s for a component ordinal marker', async (_name, markerFill, numeralFill, expected) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-ordinal-color-component-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      `<svg viewBox="0 0 240 160"><g color="#155e75" data-component="owner"><rect x="60" y="40" width="80" height="60" style="fill: #ecfeff; stroke: currentColor"/></g><g data-annotation="note" data-annotation-owner-kind="component" data-annotation-owner-id="owner"><g data-architecture-token="common:ordinal-marker" data-ordinal="1"><circle cx="14" cy="14" r="14" fill="${markerFill}"/><text x="14" y="14" text-anchor="middle" dominant-baseline="central" style="fill:${numeralFill};font-family:'SF Compact Rounded','.SF Compact Rounded',ui-rounded,sans-serif;font-size:18px;font-weight:600">1</text></g></g></svg>`,
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: owner\nrelationships: []\nannotations:\n  - id: note\n    owner: { kind: component, id: owner }\n    content: { type: ordinal-label, ordinal: 1, label: Build }\n    placement: { region: outside, anchor: bottom-left, gap: regular }\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'ORDINAL_MARKER_OWNER_COLOR')).toEqual(
+      expect.objectContaining({ status: expected }),
+    );
+  });
+
+  it('selects the canonical left candidate on the target-nearest vertical route segment', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-ordinal-candidate-rel-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      `<svg viewBox="0 0 400 300"><g data-relationship="source-target"><path d="M50 50 H200 V200" stroke="#6d28d9"/></g><g data-annotation="note" data-annotation-owner-kind="relationship" data-annotation-owner-id="source-target" data-annotation-resolved-candidate="segment-0:left" data-annotation-resolved-segment="0" data-annotation-resolved-side="left" data-annotation-resolved-gap="regular" data-annotation-fallback-reason="none"><rect data-annotation-bounds="true" x="108" y="111" width="76" height="28" fill="transparent"/><rect data-annotation-label-bounds="true" x="108" y="117" width="40" height="16" fill="transparent"/><g transform="translate(156 111)" color="#6d28d9" data-architecture-token="common:ordinal-marker" data-ordinal="1"><circle cx="14" cy="14" r="14" fill="currentColor"/><text x="14" y="19" fill="#fff">1</text></g><text x="128" y="129">Build</text></g></svg>`,
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components: []\nrelationships:\n  - { id: source-target, from: source, to: target }\nannotations:\n  - id: note\n    owner: { kind: relationship, id: source-target }\n    content: { type: ordinal-label, ordinal: 1, label: Build }\n    placement: { strategy: owner-candidates, gap: regular }\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'ANNOTATION_OWNERSHIP_PLACEMENT')).toEqual(
+      expect.objectContaining({ status: 'PASS' }),
+    );
+  });
+
+  it('selects the canonical above candidate on the target-nearest horizontal route segment', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-ordinal-candidate-horizontal-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      `<svg viewBox="0 0 400 300"><g data-relationship="source-target"><path d="M50 100 V200 H300" stroke="#6d28d9"/></g><g data-annotation="note" data-annotation-owner-kind="relationship" data-annotation-owner-id="source-target" data-annotation-resolved-candidate="segment-0:above" data-annotation-resolved-segment="0" data-annotation-resolved-side="above" data-annotation-resolved-gap="regular" data-annotation-fallback-reason="none"><rect data-annotation-bounds="true" x="161" y="156" width="76" height="28" fill="transparent"/><rect data-annotation-label-bounds="true" x="197" y="162" width="40" height="16" fill="transparent"/><g transform="translate(161 156)" data-architecture-token="common:ordinal-marker" data-ordinal="1"><circle cx="14" cy="14" r="14" fill="#6d28d9"/><text x="14" y="19" fill="#fff">1</text></g><text x="197" y="174">Build</text></g></svg>`,
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components: []\nrelationships:\n  - { id: source-target, from: source, to: target }\nannotations:\n  - id: note\n    owner: { kind: relationship, id: source-target }\n    content: { type: ordinal-label, ordinal: 1, label: Build }\n    placement: { strategy: owner-candidates, gap: regular }\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'ANNOTATION_OWNERSHIP_PLACEMENT')).toEqual(
+      expect.objectContaining({ status: 'PASS' }),
+    );
+  });
+
+  it('selects outside bottom-left as the first component ordinal candidate', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-ordinal-candidate-component-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      `<svg viewBox="0 0 400 300"><g data-component="owner"><rect x="100" y="80" width="120" height="80" fill="#ecfeff" stroke="#155e75"/></g><g data-annotation="note" data-annotation-owner-kind="component" data-annotation-owner-id="owner" data-annotation-resolved-candidate="bottom-left" data-annotation-resolved-region="outside" data-annotation-resolved-anchor="bottom-left" data-annotation-resolved-gap="regular" data-annotation-fallback-reason="none"><rect data-annotation-bounds="true" x="100" y="176" width="116" height="28" fill="transparent"/><rect data-annotation-label-bounds="true" x="136" y="182" width="80" height="16" fill="transparent"/><g transform="translate(100 176)" data-architecture-token="common:ordinal-marker" data-ordinal="2"><circle cx="14" cy="14" r="14" fill="#ecfeff"/><text x="14" y="19" fill="#155e75">2</text></g><text x="136" y="194">metadata</text></g></svg>`,
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: owner\nrelationships: []\nannotations:\n  - id: note\n    owner: { kind: component, id: owner }\n    content: { type: ordinal-label, ordinal: 2, label: metadata }\n    placement: { strategy: owner-candidates, gap: regular }\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'ANNOTATION_OWNERSHIP_PLACEMENT')).toEqual(
+      expect.objectContaining({ status: 'PASS' }),
+    );
+  });
+
+  it('uses component bottom-right only when bottom-left is geometrically illegal', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-ordinal-component-fallback-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      `<svg viewBox="0 0 400 300"><g data-component="owner"><rect x="100" y="80" width="120" height="80" fill="#ecfeff" stroke="#155e75"/></g><rect data-component="blocker" x="90" y="176" width="40" height="28" fill="#eee" stroke="#333"/><g data-annotation="note" data-annotation-owner-kind="component" data-annotation-owner-id="owner" data-annotation-resolved-candidate="bottom-right" data-annotation-resolved-region="outside" data-annotation-resolved-anchor="bottom-right" data-annotation-resolved-gap="regular" data-annotation-fallback-reason="bottom-left=component"><rect data-annotation-bounds="true" x="144" y="176" width="76" height="28" fill="transparent"/><rect data-annotation-label-bounds="true" x="144" y="182" width="40" height="16" fill="transparent"/><g transform="translate(192 176)" data-architecture-token="common:ordinal-marker" data-ordinal="2"><circle cx="14" cy="14" r="14" fill="#ecfeff"/><text x="14" y="19" fill="#155e75">2</text></g><text x="144" y="194">meta</text></g></svg>`,
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: owner\n  - id: blocker\nrelationships: []\nannotations:\n  - id: note\n    owner: { kind: component, id: owner }\n    content: { type: ordinal-label, ordinal: 2, label: meta }\n    placement: { strategy: owner-candidates, gap: regular }\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'ANNOTATION_OWNERSHIP_PLACEMENT')).toEqual(
+      expect.objectContaining({ status: 'PASS' }),
+    );
+  });
+
+  it('tries the opposite normal before an earlier segment when the canonical candidate hits the owner route', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-ordinal-owner-route-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      `<svg viewBox="0 0 450 300"><g data-relationship="source-target"><path d="M50 175 H250 V100 H300 V250" stroke="#6d28d9"/></g><g data-annotation="note" data-annotation-owner-kind="relationship" data-annotation-owner-id="source-target" data-annotation-resolved-candidate="segment-0:right" data-annotation-resolved-segment="0" data-annotation-resolved-side="right" data-annotation-resolved-gap="regular" data-annotation-fallback-reason="segment-0:left=owner-route"><rect data-annotation-bounds="true" x="316" y="161" width="76" height="28" fill="transparent"/><rect data-annotation-label-bounds="true" x="352" y="167" width="40" height="16" fill="transparent"/><g transform="translate(316 161)" data-architecture-token="common:ordinal-marker" data-ordinal="1"><circle cx="14" cy="14" r="14" fill="#6d28d9"/><text x="14" y="19" fill="#fff">1</text></g><text x="352" y="179">Build</text></g></svg>`,
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components: []\nrelationships:\n  - { id: source-target, from: source, to: target }\nannotations:\n  - id: note\n    owner: { kind: relationship, id: source-target }\n    content: { type: ordinal-label, ordinal: 1, label: Build }\n    placement: { strategy: owner-candidates, gap: regular }\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'ANNOTATION_OWNERSHIP_PLACEMENT')).toEqual(
+      expect.objectContaining({ status: 'PASS' }),
+    );
+  });
+
+  it('rejects transparent phantom padding around otherwise valid ordinal content', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-ordinal-phantom-padding-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      `<svg viewBox="0 0 400 300"><g data-relationship="source-target"><path d="M50 50 H200 V200" stroke="#6d28d9"/></g><g data-annotation="note" data-annotation-owner-kind="relationship" data-annotation-owner-id="source-target" data-annotation-resolved-candidate="segment-0:left" data-annotation-resolved-segment="0" data-annotation-resolved-side="left" data-annotation-resolved-gap="regular" data-annotation-fallback-reason="none"><rect data-annotation-bounds="true" x="104" y="111" width="80" height="28" fill="transparent"/><rect data-annotation-label-bounds="true" x="108" y="117" width="40" height="16" fill="transparent"/><g transform="translate(156 111)" data-architecture-token="common:ordinal-marker" data-ordinal="1"><circle cx="14" cy="14" r="14" fill="#6d28d9"/><text x="14" y="19" fill="#fff">1</text></g><text x="128" y="129">Build</text></g></svg>`,
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components: []\nrelationships:\n  - { id: source-target, from: source, to: target }\nannotations:\n  - id: note\n    owner: { kind: relationship, id: source-target }\n    content: { type: ordinal-label, ordinal: 1, label: Build }\n    placement: { strategy: owner-candidates, gap: regular }\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'ANNOTATION_OWNERSHIP_PLACEMENT')).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/phantom padding/i),
+      }),
+    );
+  });
+
+  it('rejects an unnecessary ordinal fallback when the canonical candidate is legal', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-ordinal-unnecessary-fallback-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      `<svg viewBox="0 0 450 300"><g data-relationship="source-target"><path d="M50 50 H200 V200" stroke="#6d28d9"/></g><g data-annotation="note" data-annotation-owner-kind="relationship" data-annotation-owner-id="source-target" data-annotation-resolved-candidate="segment-0:right" data-annotation-resolved-segment="0" data-annotation-resolved-side="right" data-annotation-resolved-gap="regular" data-annotation-fallback-reason="segment-0:left=component"><rect data-annotation-bounds="true" x="216" y="111" width="76" height="28" fill="transparent"/><rect data-annotation-label-bounds="true" x="252" y="117" width="40" height="16" fill="transparent"/><g transform="translate(216 111)" data-architecture-token="common:ordinal-marker" data-ordinal="1"><circle cx="14" cy="14" r="14" fill="#6d28d9"/><text x="14" y="19" fill="#fff">1</text></g><text x="252" y="129">Build</text></g></svg>`,
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components: []\nrelationships:\n  - { id: source-target, from: source, to: target }\nannotations:\n  - id: note\n    owner: { kind: relationship, id: source-target }\n    content: { type: ordinal-label, ordinal: 1, label: Build }\n    placement: { strategy: owner-candidates, gap: regular }\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'ANNOTATION_OWNERSHIP_PLACEMENT')).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/unnecessary fallback/i),
+      }),
+    );
+  });
+
+  it('rejects a common:user component with no visible model label', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-external-actor-label-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      '<svg viewBox="0 0 300 160"><rect data-container="system" x="80" y="20" width="200" height="120" stroke="#999"/><g data-component="actor"><rect x="20" y="50" width="28" height="56" stroke="transparent"/></g></svg>',
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: actor\n    type: common:user\n    metadata: { label: Developer }\nrelationships: []\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'EXTERNAL_ACTOR_PLACEMENT')).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/actor.*visible.*Developer/i),
+      }),
+    );
+  });
+
+  it('rejects a common:user label that does not match model metadata.label', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-external-actor-mismatch-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      '<svg viewBox="0 0 300 160"><rect data-container="system" x="80" y="20" width="200" height="120" stroke="#999"/><g data-component="actor"><rect x="20" y="50" width="28" height="56" stroke="transparent"/><text x="34" y="125" text-anchor="middle">User</text></g></svg>',
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: actor\n    type: common:user\n    metadata: { label: Developer }\nrelationships: []\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'EXTERNAL_ACTOR_PLACEMENT')).toEqual(
+      expect.objectContaining({ status: 'FAIL', message: expect.stringMatching(/Developer/) }),
+    );
+  });
+
+  it('rejects a common:user actor whose visible component bounds are inside a declared container', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-external-actor-inside-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      '<svg viewBox="0 0 300 160"><rect data-container="system" x="80" y="20" width="200" height="120" stroke="#999"/><g data-component="actor"><rect x="100" y="50" width="28" height="56" stroke="transparent"/><text x="114" y="125" text-anchor="middle">Developer</text></g></svg>',
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: actor\n    type: common:user\n    metadata: { label: Developer }\nrelationships: []\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'EXTERNAL_ACTOR_PLACEMENT')).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/actor.*container.*system/i),
+      }),
+    );
+  });
+
+  it('accepts a visibly labelled common:user actor outside declared containers', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-external-actor-outside-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      '<svg viewBox="0 0 300 160"><rect data-container="system" x="80" y="20" width="200" height="120" stroke="#999"/><g data-component="actor"><rect x="20" y="50" width="28" height="56" stroke="transparent"/><text x="34" y="125" text-anchor="middle">Developer</text></g></svg>',
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: actor\n    type: common:user\n    metadata: { label: Developer }\nrelationships: []\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'EXTERNAL_ACTOR_PLACEMENT')).toEqual(
+      expect.objectContaining({ status: 'PASS' }),
+    );
+  });
+
+  it('rejects unequal clear edge distances within one declared external-entry distance track', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-external-distance-mismatch-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      '<svg viewBox="0 0 500 180"><metadata data-relationship-distance-track-id="external-entry" data-relationship-distance-track-tolerance="1"/><rect data-component="actor-a" x="0" y="30" width="20" height="40" stroke="#000"/><rect data-component="target-a" x="100" y="30" width="50" height="40" stroke="#000"/><path data-relationship="entry-a" data-relationship-distance-track="external-entry" d="M20 50 H100" stroke="#000"/><rect data-component="actor-b" x="480" y="100" width="20" height="40" stroke="#000"/><rect data-component="target-b" x="300" y="100" width="50" height="40" stroke="#000"/><path data-relationship="entry-b" data-relationship-distance-track="external-entry" d="M480 120 H350" stroke="#000"/></svg>',
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - { id: actor-a, type: common:user, metadata: { label: A } }\n  - { id: target-a, type: core:component.service }\n  - { id: actor-b, type: common:user, metadata: { label: B } }\n  - { id: target-b, type: core:component.service }\nrelationships:\n  - { id: entry-a, from: actor-a, to: target-a }\n  - { id: entry-b, from: actor-b, to: target-b }\nrelationshipDistanceTracks:\n  - { id: external-entry, tolerance: 1, members: [entry-a, entry-b] }\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'EXTERNAL_ENTRY_DISTANCE_TRACK')).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/external-entry.*entry-a.*80.*entry-b.*130/i),
+      }),
+    );
+  });
+
+  it('accepts equal clear edge distances within one declared external-entry distance track', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-external-distance-equal-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      '<svg viewBox="0 0 500 180"><metadata data-relationship-distance-track-id="external-entry" data-relationship-distance-track-tolerance="1"/><rect data-component="actor-a" x="0" y="30" width="20" height="40" stroke="#000"/><rect data-component="target-a" x="100" y="30" width="50" height="40" stroke="#000"/><path data-relationship="entry-a" data-relationship-distance-track="external-entry" d="M20 50 H100" stroke="#000"/><rect data-component="actor-b" x="480" y="100" width="20" height="40" stroke="#000"/><rect data-component="target-b" x="350" y="100" width="50" height="40" stroke="#000"/><path data-relationship="entry-b" data-relationship-distance-track="external-entry" d="M480 120 H400" stroke="#000"/></svg>',
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - { id: actor-a, type: common:user, metadata: { label: A } }\n  - { id: target-a, type: core:component.service }\n  - { id: actor-b, type: common:user, metadata: { label: B } }\n  - { id: target-b, type: core:component.service }\nrelationships:\n  - { id: entry-a, from: actor-a, to: target-a }\n  - { id: entry-b, from: actor-b, to: target-b }\nrelationshipDistanceTracks:\n  - { id: external-entry, tolerance: 1, members: [entry-a, entry-b] }\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'EXTERNAL_ENTRY_DISTANCE_TRACK')).toEqual(
+      expect.objectContaining({ status: 'PASS' }),
+    );
+  });
+
+  it('rejects an unobstructed external entry whose target endpoint misses the facing-side midpoint', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-external-target-midpoint-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      '<svg viewBox="0 0 300 160"><rect data-container="system" x="80" y="10" width="200" height="140" stroke="#999"/><g data-component="actor"><rect x="20" y="40" width="28" height="56" stroke="transparent"/><text x="34" y="115" text-anchor="middle">Developer</text></g><rect data-component="target" x="120" y="28" width="80" height="80" fill="#eef" stroke="#000"/><path data-relationship="entry" d="M48 68 H100 V66 H120" stroke="#000"/></svg>',
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - { id: actor, type: common:user, metadata: { label: Developer } }\n  - { id: target, type: core:component.service }\nrelationships:\n  - { id: entry, from: actor, to: target }\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'EXTERNAL_ACTOR_ENTRY_GEOMETRY')).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/entry.*target.*midpoint/i),
+      }),
+    );
+  });
+
+  it('rejects an unobstructed external entry whose source endpoint misses the facing-side midpoint', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-external-source-midpoint-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      '<svg viewBox="0 0 300 160"><rect data-container="system" x="80" y="10" width="200" height="140" stroke="#999"/><g data-component="actor"><rect x="20" y="40" width="28" height="56" stroke="transparent"/><text x="34" y="115" text-anchor="middle">Developer</text></g><rect data-component="target" x="120" y="28" width="80" height="80" fill="#eef" stroke="#000"/><path data-relationship="entry" d="M48 66 H100 V68 H120" stroke="#000"/></svg>',
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - { id: actor, type: common:user, metadata: { label: Developer } }\n  - { id: target, type: core:component.service }\nrelationships:\n  - { id: entry, from: actor, to: target }\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'EXTERNAL_ACTOR_ENTRY_GEOMETRY')).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/entry.*source.*midpoint/i),
+      }),
+    );
+  });
+
+  it('accepts a straight centered external entry crossing into a declared system container', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-external-centered-pass-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      '<svg viewBox="0 0 300 160"><rect data-container="system" x="80" y="10" width="200" height="140" stroke="#999"/><g data-component="actor"><rect x="20" y="40" width="28" height="56" stroke="transparent"/><text x="34" y="115" text-anchor="middle">Developer</text></g><rect data-component="target" x="120" y="28" width="80" height="80" fill="#eef" stroke="#000"/><path data-relationship="entry" d="M48 68 H120" stroke="#000"/></svg>',
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - { id: actor, type: common:user, metadata: { label: Developer } }\n  - { id: target, type: core:component.service }\nrelationships:\n  - { id: entry, from: actor, to: target }\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    for (const id of ['EXTERNAL_ACTOR_PLACEMENT', 'EXTERNAL_ACTOR_ENTRY_GEOMETRY'])
+      expect(reports[0].checks.find((c) => c.id === id)).toEqual(
+        expect.objectContaining({ status: 'PASS' }),
+      );
+  });
+
+  it('prefers a collision-free joint actor move plus centered zero-bend connector over a fixed-node off-center route', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-external-joint-candidate-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      '<svg viewBox="0 0 300 160"><rect data-container="system" x="80" y="10" width="200" height="140" stroke="#999"/><g data-component="actor"><rect x="20" y="20" width="28" height="56" stroke="transparent"/><text x="34" y="95" text-anchor="middle">Developer</text></g><rect data-component="target" x="120" y="40" width="80" height="56" fill="#eef" stroke="#000"/><path data-relationship="entry" d="M48 48 H120" stroke="#000"/></svg>',
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - { id: actor, type: common:user, metadata: { label: Developer } }\n  - { id: target, type: core:component.service }\nrelationships:\n  - { id: entry, from: actor, to: target }\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'EXTERNAL_ACTOR_ENTRY_GEOMETRY')).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/joint actor\+connector candidate.*move actor.*20/i),
+      }),
+    );
+  });
+
   it('exits 1 and names MISSING_COMPONENT when a model component has no data-component in the SVG', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-missing-component-'));
     const svgPath = path.join(dir, 'final.svg');
@@ -476,6 +1028,797 @@ describe('tools/rules-lint.mjs cross-layer checks', () => {
     const check = reports[0].checks.find((c) => c.id === 'UNTRACEABLE_VISUAL / MISSING_COMPONENT');
     expect(check?.status).toBe('FAIL');
     expect(check?.message).toMatch(/MISSING_COMPONENT/);
+  });
+
+  it('PASSes RELATIONSHIP_ENDPOINT_BINDING when a declared relationship starts and ends perpendicularly on its declared component boundaries', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-endpoint-pass-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(svgPath, ENDPOINT_BOUND_SVG);
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+
+    const { result, reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(result.exitCode).toBe(1); // unrelated baseline SVG checks may fail; endpoint binding must pass.
+    const check = reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_BINDING');
+    expect(check?.status).toBe('PASS');
+    expect(check?.message).toMatch(/1 declared relationship/);
+  });
+
+  it('FAILs annotation ownership when a spec annotation uses raw coordinates', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-annotation-raw-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(svgPath, ENDPOINT_BOUND_SVG);
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\nrelationships: []\nannotations:\n  - id: note\n    owner: { kind: component, id: source }\n    content: { type: text, text: hello }\n    placement: { region: inside, anchor: center, gap: regular, x: 10 }\n',
+    );
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'ANNOTATION_OWNERSHIP_PLACEMENT')).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/note.*raw coordinate/i),
+      }),
+    );
+  });
+
+  it('FAILs annotation ownership for an illegal relationship placement and gap', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-annotation-enum-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(svgPath, ENDPOINT_BOUND_SVG);
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\nannotations:\n  - id: note\n    owner: { kind: relationship, id: source-target }\n    content: { type: text, text: hello }\n    placement: { anchor: center, side: above, gap: 12 }\n',
+    );
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'ANNOTATION_OWNERSHIP_PLACEMENT')).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/note.*placement|gap/i),
+      }),
+    );
+  });
+
+  it('FAILs annotation ownership when a declared SVG annotation binding is missing', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-annotation-missing-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(svgPath, ENDPOINT_BOUND_SVG);
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\nrelationships: []\nannotations:\n  - id: note\n    owner: { kind: component, id: source }\n    content: { type: text, text: hello }\n    placement: { region: inside, anchor: center, gap: regular }\n',
+    );
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'ANNOTATION_OWNERSHIP_PLACEMENT')).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/note.*missing SVG/i),
+      }),
+    );
+  });
+
+  it('FAILs an unknown SVG annotation and incomplete ordinal binding group', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-annotation-ordinal-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace(
+        '</svg>',
+        '<g data-annotation="extra"/><g data-annotation="note" data-annotation-owner-kind="component" data-annotation-owner-id="source"><text>Build</text></g></svg>',
+      ),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\nrelationships: []\nannotations:\n  - id: note\n    owner: { kind: component, id: source }\n    content: { type: ordinal-label, ordinal: 1, label: Build }\n    placement: { region: inside, anchor: center, gap: regular }\n',
+    );
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'ANNOTATION_OWNERSHIP_PLACEMENT')).toEqual(
+      expect.objectContaining({ status: 'FAIL', message: expect.stringMatching(/extra|ordinal/i) }),
+    );
+  });
+
+  it.each([
+    [
+      'PASS',
+      'above',
+      'regular',
+      '<rect data-annotation-bounds="true" x="20" y="44" width="20" height="20" fill="transparent"/><text x="24" y="58">Build</text>',
+      'PASS',
+    ],
+    [
+      'FAILs a wrong gap',
+      'above',
+      'regular',
+      '<rect data-annotation-bounds="true" x="20" y="50" width="20" height="20" fill="transparent"/><text x="24" y="64">Build</text>',
+      'FAIL',
+    ],
+    [
+      'FAILs a wrong side',
+      'below',
+      'regular',
+      '<rect data-annotation-bounds="true" x="20" y="44" width="20" height="20" fill="transparent"/><text x="24" y="58">Build</text>',
+      'FAIL',
+    ],
+    [
+      'FAILs a non-preferred resolved placement',
+      'left',
+      'regular',
+      '<rect data-annotation-bounds="true" x="20" y="44" width="20" height="20" fill="transparent"/><text x="24" y="58">Build</text>',
+      'FAIL',
+    ],
+    ['FAILs without bounds', 'above', 'regular', '<text x="24" y="58">Build</text>', 'FAIL'],
+    [
+      'FAILs descendants outside bounds',
+      'above',
+      'regular',
+      '<rect data-annotation-bounds="true" x="20" y="44" width="20" height="20" fill="transparent"/><rect x="14" y="44" width="8" height="8"/><text x="24" y="58">Build</text>',
+      'FAIL',
+    ],
+  ])('relationship middle placement %s', async (_name, side, gap, contents, expected) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-annotation-relationship-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    // The path length is 180 (20 right, 100 down, 60 right): its arc midpoint is
+    // (30, 80), unlike its bbox midpoint (50, 60). This guards against bbox math.
+    fs.writeFileSync(
+      svgPath,
+      `<svg><g data-relationship="source-target"><path d="M10 10 H30 V110 H90"/></g><g transform="translate(0 0)" data-annotation="note" data-annotation-owner-kind="relationship" data-annotation-owner-id="source-target" data-annotation-resolved-anchor="middle" data-annotation-resolved-side="${side}" data-annotation-resolved-gap="${gap}">${contents}</g></svg>`,
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components: []\nrelationships:\n  - id: source-target\n    from: source\n    to: target\nannotations:\n  - id: note\n    owner: { kind: relationship, id: source-target }\n    content: { type: text, text: Build }\n    placement: { anchor: middle, side: above, gap: regular, fallbacks: [{ anchor: middle, side: left, gap: compact }] }\n',
+    );
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'ANNOTATION_OWNERSHIP_PLACEMENT')).toEqual(
+      expect.objectContaining({ status: expected }),
+    );
+  });
+
+  it('FAILs explicit layout tracks when a declared member drifts beyond tolerance', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-track-drift-'));
+    const svgPath = path.join(dir, 'final.svg');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace(
+        '\n  <rect x="10"',
+        '\n  <metadata data-layout-track-id="column" data-layout-track-axis="x" data-layout-track-center="35" data-layout-track-tolerance="1"/>\n  <rect x="10"',
+      )
+        .replace('data-component="source"', 'data-component="source" data-layout-track="column"')
+        .replace('data-component="target"', 'data-component="target" data-layout-track="column"'),
+    );
+    const { reports } = await runJson([svgPath]);
+    expect(reports[0].checks.find((c) => c.id === 'LAYOUT_TRACK_ALIGNMENT')).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/column.*max deviation/i),
+      }),
+    );
+  });
+
+  it('FAILs connector clearance for an unrelated component eight units from a route', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-clearance-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace(
+        '<g data-relationship',
+        '<rect x="100" y="18" width="40" height="24" stroke="#000" data-component="blocker"/><g data-relationship',
+      ),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\n  - id: blocker\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'CONNECTOR_COMPONENT_CLEARANCE')).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/source-target.*8.*24/),
+      }),
+    );
+  });
+
+  // Removing the cross-layer registry entry would omit this check entirely;
+  // no model must remain an explicit evidence gap rather than a silent PASS.
+  it('reports midpoint preference NOT-CHECKABLE without --model', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-no-model-'));
+    const svgPath = path.join(dir, 'final.svg');
+    fs.writeFileSync(svgPath, ENDPOINT_BOUND_SVG);
+
+    const { reports } = await runJson([svgPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE'),
+    ).toEqual(
+      expect.objectContaining({
+        status: 'NOT-CHECKABLE',
+        message: expect.stringMatching(/needs --model/),
+      }),
+    );
+  });
+
+  it('PASSes RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE for a straight route whose endpoints are both face midpoints', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-pass-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(svgPath, ENDPOINT_BOUND_SVG);
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE'),
+    ).toEqual(expect.objectContaining({ status: 'PASS' }));
+  });
+
+  it('resolves polygon component boundaries for relationship endpoint binding', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-polygon-boundary-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      '<svg viewBox="0 0 240 100"><g data-component="source"><polygon points="10,30 50,30 60,70 20,70" fill="#fff" stroke="#000"/></g><rect x="180" y="30" width="50" height="40" fill="#fff" stroke="#000" data-component="target"/><g data-relationship="source-target"><path d="M55 50 H180" marker-end="url(#arrow)"/></g></svg>',
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_BINDING')).toEqual(
+      expect.objectContaining({ status: 'PASS' }),
+    );
+  });
+
+  it('reports midpoint preference NOT-CHECKABLE when a declared relationship has no SVG binding', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-unbound-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(svgPath, ENDPOINT_BOUND_SVG.replace(/<g data-relationship[\s\S]*?<\/g>/, ''));
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE'),
+    ).toEqual(
+      expect.objectContaining({
+        status: 'NOT-CHECKABLE',
+        message: expect.stringMatching(/need finite/),
+      }),
+    );
+  });
+
+  it('reports midpoint preference NOT-CHECKABLE for an unsupported connector path command', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-unsupported-route-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace('M60 50 H180', 'M60 40 C100 20 140 60 180 40'),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE'),
+    ).toEqual(
+      expect.objectContaining({
+        status: 'NOT-CHECKABLE',
+        message: expect.stringMatching(/need finite/),
+      }),
+    );
+  });
+
+  // Removing ancestor-transform application from either boundaries or routes
+  // turns this otherwise decisive direct witness into NOT-CHECKABLE.
+  it('keeps midpoint preference checkable under a shared component and connector transform', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-transform-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace('<rect', '<g transform="translate(100 20)"><rect')
+        .replace('</svg>', '</g></svg>')
+        .replace('M60 50 H180', 'M60 40 H180'),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE'),
+    ).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/candidate=direct/),
+      }),
+    );
+  });
+
+  it('FAILs RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE with a witness when paired face midpoints preserve a straight route', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-witness-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(svgPath, ENDPOINT_BOUND_SVG.replace('M60 50 H180', 'M60 40 H180'));
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE'),
+    ).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/source-target.*current=.*midpoint=.*candidate=/),
+      }),
+    );
+  });
+
+  it('PASSes midpoint preference when its source anchor is explicitly locked', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-source-lock-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace('M60 50 H180', 'M60 40 H180').replace(
+        'data-relationship="source-target"',
+        'data-relationship="source-target" data-lock-source-anchor="true"',
+      ),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE'),
+    ).toEqual(expect.objectContaining({ status: 'PASS' }));
+  });
+
+  it('PASSes midpoint preference when its direct midpoint candidate intersects a declared exclusion', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-exclusion-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace('M60 50 H180', 'M60 40 H180').replace(
+        '<g data-relationship="source-target">',
+        '<g data-relationship="source-target"><rect x="100" y="45" width="40" height="10" data-routing-exclusion="true"/>',
+      ),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE'),
+    ).toEqual(expect.objectContaining({ status: 'PASS' }));
+  });
+
+  it('does not FAIL midpoint preference when changing to midpoints would add bends', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-bends-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace('M60 50 H180', 'M60 40 H180').replace(
+        'y="30" width="50" height="40" stroke="#000" data-component="target"',
+        'y="20" width="50" height="40" stroke="#000" data-component="target"',
+      ),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE')?.status,
+    ).not.toBe('FAIL');
+  });
+
+  it('PASSes midpoint preference when a top-to-bottom midpoint route would add bends', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-vertical-bends-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace(
+        '<rect x="10" y="30" width="50" height="40"',
+        '<rect x="10" y="30" width="100" height="40"',
+      )
+        .replace(
+          '<rect x="180" y="30" width="50" height="40"',
+          '<rect x="30" y="100" width="100" height="40"',
+        )
+        .replace('M60 50 H180', 'M80 70 V100'),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE'),
+    ).toEqual(expect.objectContaining({ status: 'PASS' }));
+  });
+
+  it('FAILs midpoint preference for a direct top-to-bottom midpoint candidate', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-vertical-direct-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace(
+        '<rect x="180" y="30" width="50" height="40"',
+        '<rect x="10" y="100" width="50" height="40"',
+      ).replace('M60 50 H180', 'M45 70 V100'),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE'),
+    ).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/candidate=direct/),
+      }),
+    );
+  });
+
+  it('PASSes midpoint preference when moving one endpoint to its midpoint equally worsens the other', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-tradeoff-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace('M60 50 H180', 'M60 40 H180').replace(
+        'y="30" width="50" height="40" stroke="#000" data-component="target"',
+        'y="20" width="50" height="40" stroke="#000" data-component="target"',
+      ),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE'),
+    ).toEqual(expect.objectContaining({ status: 'PASS' }));
+  });
+
+  it('does not FAIL midpoint preference when the equal-bend midpoint candidate crosses an unrelated component', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-obstacle-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace(
+        '<g data-relationship',
+        '<rect x="90" y="30" width="50" height="40" stroke="#000" data-component="blocker"/>\n  <g data-relationship',
+      ).replace('M60 50 H180', 'M60 40 H180'),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\n  - id: blocker\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE'),
+    ).toEqual(expect.objectContaining({ status: 'PASS' }));
+  });
+
+  it('FAILs midpoint preference with a one-bend midpoint L witness', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-l-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace('M60 50 H180', 'M60 40 H120 V80 H205').replace(
+        'y="30" width="50" height="40" stroke="#000" data-component="target"',
+        'y="80" width="50" height="40" stroke="#000" data-component="target"',
+      ),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE'),
+    ).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/candidate=one-bend/),
+      }),
+    );
+  });
+
+  it('FAILs midpoint preference for a top-to-side one-bend midpoint candidate', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-top-side-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace('M60 50 H180', 'M45 30 V100 H180').replace(
+        'y="30" width="50" height="40" stroke="#000" data-component="target"',
+        'y="80" width="50" height="40" stroke="#000" data-component="target"',
+      ),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE'),
+    ).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/candidate=one-bend/),
+      }),
+    );
+  });
+
+  // Dropping Q commands from endpoint reconstruction makes this route
+  // NOT-CHECKABLE rather than finding its one-bend witness.
+  it('finds a midpoint witness through an r=5 rounded connector route', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-rounded-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace(
+        'M60 50 H180',
+        'M60 40 H115 Q120 40 120 45 V70 H200 Q205 70 205 75 V80',
+      ).replace(
+        'y="30" width="50" height="40" stroke="#000" data-component="target"',
+        'y="80" width="50" height="40" stroke="#000" data-component="target"',
+      ),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE'),
+    ).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/candidate=one-bend/),
+      }),
+    );
+  });
+
+  it('FAILs midpoint preference with a two-bend midpoint witness when bend count ties', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-two-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace('M60 50 H180', 'M60 40 H120 V100 H180').replace(
+        'y="30" width="50" height="40" stroke="#000" data-component="target"',
+        'y="80" width="50" height="40" stroke="#000" data-component="target"',
+      ),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE'),
+    ).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/candidate=two-bend/),
+      }),
+    );
+  });
+
+  it('does not FAIL when a midpoint candidate crosses an unrelated relationship', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-crossing-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace('M60 50 H180', 'M60 40 H180').replace(
+        '</svg>',
+        '<rect x="110" y="0" width="20" height="10" stroke="#000" data-component="other-source"/><rect x="110" y="90" width="20" height="10" stroke="#000" data-component="other-target"/><g data-relationship="other"><path d="M120 10 V90"/></g></svg>',
+      ),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\n  - id: other-source\n  - id: other-target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n  - id: other\n    from: other-source\n    to: other-target\n',
+    );
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE')?.status,
+    ).toBe('PASS');
+  });
+
+  // Removing the shared-endpoint allowance would incorrectly suppress this
+  // otherwise decisive source-target witness.
+  it('does not treat a fan-in route sharing the target as a midpoint-candidate blocker', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-fanin-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace('M60 50 H180', 'M60 40 H180').replace(
+        '</svg>',
+        '<rect x="110" y="0" width="20" height="10" stroke="#000" data-component="other-source"/><g data-relationship="other-target"><path d="M120 10 V60 H205 V30"/></g></svg>',
+      ),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\n  - id: other-source\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n  - id: other-target\n    from: other-source\n    to: target\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE'),
+    ).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/source-target.*candidate=direct/),
+      }),
+    );
+  });
+
+  // Treating collinear overlap as an intersection would incorrectly suppress
+  // this otherwise decisive source-target witness.
+  it('does not treat a collinear shared trunk as a midpoint-candidate blocker', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-midpoint-shared-trunk-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace('M60 50 H180', 'M60 40 H180').replace(
+        '</svg>',
+        '<g data-relationship="other"><path d="M60 50 H180"/></g></svg>',
+      ),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n  - id: other\n    from: source\n    to: target\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE'),
+    ).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/source-target.*candidate=direct/),
+      }),
+    );
+  });
+
+  it.each([
+    [
+      'a detached source',
+      ENDPOINT_BOUND_SVG.replace('M60 50 H180', 'M80 50 H180'),
+      'SOURCE_ENDPOINT_DETACHED',
+    ],
+    [
+      'a detached target',
+      ENDPOINT_BOUND_SVG.replace('M60 50 H180', 'M60 50 H160'),
+      'TARGET_ENDPOINT_DETACHED',
+    ],
+    [
+      'a source inside its component',
+      ENDPOINT_BOUND_SVG.replace('M60 50 H180', 'M40 50 H180'),
+      'SOURCE_ENDPOINT_INSIDE_COMPONENT',
+    ],
+    [
+      'a target inside its component',
+      ENDPOINT_BOUND_SVG.replace('M60 50 H180', 'M60 50 H200'),
+      'TARGET_ENDPOINT_INSIDE_COMPONENT',
+    ],
+    [
+      'an endpoint on a wrong component',
+      ENDPOINT_BOUND_SVG.replace('M60 50 H180', 'M60 50 H130').replace(
+        '<g data-relationship',
+        '<rect x="130" y="30" width="30" height="40" stroke="#000" data-component="wrong"/>\n  <g data-relationship',
+      ),
+      'TARGET_ENDPOINT_WRONG_COMPONENT',
+    ],
+    [
+      'a non-perpendicular source leg',
+      ENDPOINT_BOUND_SVG.replace('M60 50 H180', 'M60 50 L180 60'),
+      'SOURCE_SEGMENT_NOT_PERPENDICULAR',
+    ],
+    [
+      'a missing rendered relationship binding',
+      ENDPOINT_BOUND_SVG.replace('data-relationship="source-target"', 'data-relationship="other"'),
+      'UNBOUND_RENDERED_RELATIONSHIP',
+    ],
+  ])('FAILs RELATIONSHIP_ENDPOINT_BINDING for %s', async (_name, svg, expected) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-endpoint-fail-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(svgPath, svg);
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    const check = reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_BINDING');
+    expect(check?.status).toBe('FAIL');
+    expect(check?.message).toContain(expected);
+  });
+
+  it('FAILs RELATIONSHIP_ENDPOINT_BINDING when a model relationship names an absent component, while plain SVG mode stays NOT-CHECKABLE', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-endpoint-model-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(svgPath, ENDPOINT_BOUND_SVG);
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\nrelationships:\n  - id: source-target\n    from: source\n    to: missing\n',
+    );
+    const withModel = await runJson([svgPath, '--model', modelPath]);
+    expect(
+      withModel.reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_BINDING'),
+    ).toEqual(
+      expect.objectContaining({
+        status: 'FAIL',
+        message: expect.stringMatching(/MODEL_ENDPOINT_UNRESOLVABLE/),
+      }),
+    );
+    const plain = await runJson([svgPath]);
+    expect(plain.reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_BINDING')).toEqual(
+      expect.objectContaining({ status: 'NOT-CHECKABLE' }),
+    );
+  });
+
+  it('PASSes transformed component and relationship geometry', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-endpoint-transform-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace('<rect x="10"', '<g transform="translate(20 10)"><rect x="10"')
+        .replace('data-component="source"/>', 'data-component="source"/></g>')
+        .replace('<rect x="180"', '<g transform="translate(20 10)"><rect x="180"')
+        .replace('data-component="target"/>', 'data-component="target"/></g>')
+        .replace('M60 50 H180', 'M80 60 H200'),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_BINDING')).toEqual(
+      expect.objectContaining({ status: 'PASS' }),
+    );
   });
 
   it("exits 1 and names DIRECTION_GEOMETRY_CONFLICT when edges run opposite view.yaml's flow.direction", async () => {
@@ -874,6 +2217,75 @@ describe('tools/rules-lint.mjs hardening (adversarial-review fixes)', () => {
     expect(check?.message).toMatch(/FULL_GATE_NOT_CHECKABLE/);
   });
 
+  it('promotes unsupported midpoint-route evidence to FULL_GATE_NOT_CHECKABLE under --full', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-full-midpoint-not-checkable-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    const viewPath = path.join(dir, 'view.yaml');
+    const censusPath = path.join(dir, 'census.yaml');
+    const sourcePath = path.join(dir, 'source.xml');
+    const layoutPath = path.join(dir, 'layout.json');
+    fs.writeFileSync(
+      svgPath,
+      ENDPOINT_BOUND_SVG.replace('M60 50 H180', 'M60 40 C100 20 140 60 180 40'),
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+    fs.writeFileSync(viewPath, 'flow:\n  direction: right\n');
+    fs.writeFileSync(
+      sourcePath,
+      '<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>' +
+        '<mxCell id="2" vertex="1" parent="1"/></root></mxGraphModel>',
+    );
+    fs.writeFileSync(
+      censusPath,
+      [
+        'source: source.xml',
+        'records:',
+        '  - source_id: "2"',
+        '    kind: vertex',
+        '    label: null',
+        '    primary_bucket: drop',
+        '    target_ids: []',
+        '    reason: "n/a"',
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      layoutPath,
+      JSON.stringify({
+        version: '0.1',
+        canvas: { width: 240, height: 100 },
+        nodes: [
+          { id: 'source', x: 10, y: 30, width: 50, height: 40, parentId: null },
+          { id: 'target', x: 180, y: 30, width: 50, height: 40, parentId: null },
+        ],
+        edges: [],
+      }),
+    );
+
+    const { result, reports } = await runJson([
+      svgPath,
+      '--full',
+      '--model',
+      modelPath,
+      '--view',
+      viewPath,
+      '--census',
+      censusPath,
+      '--layout',
+      layoutPath,
+    ]);
+    expect(result.exitCode).toBe(1);
+    const check = reports[0].checks.find(
+      (c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE',
+    );
+    expect(check?.status).toBe('FAIL');
+    expect(check?.message).toMatch(/FULL_GATE_NOT_CHECKABLE/);
+  });
+
   // RELATIONSHIP_ATTACHMENT_NOT_RENDERED: mutate a COPY of the real example-1
   // final.svg (not a synthetic minimal fixture) so these two adversarial
   // cases exercise the actual data-relationship binding final.svg now
@@ -938,12 +2350,15 @@ describe('tools/rules-lint.mjs hardening (adversarial-review fixes)', () => {
     expect(check?.message).toMatch(/user-cdn/);
   });
 
-  it('real example 1 stays exit 0 under --full with RELATIONSHIP_ATTACHMENT_NOT_RENDERED decisively PASS (never NOT-CHECKABLE)', async () => {
+  it('real example 1 keeps RELATIONSHIP_ATTACHMENT_NOT_RENDERED decisively PASS while --full blocks missing endpoint bindings', async () => {
     const { result, reports } = await runJson(fullArgsFor(path.join(example1Dir, 'final.svg')));
-    expect(result.exitCode).toBe(0);
+    expect(result.exitCode).toBe(1);
     const check = reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ATTACHMENT_NOT_RENDERED');
     expect(check?.status).toBe('PASS');
     expect(check?.message).toMatch(/2 relationship attachment/);
+    expect(reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_BINDING')?.status).toBe(
+      'FAIL',
+    );
   });
 });
 

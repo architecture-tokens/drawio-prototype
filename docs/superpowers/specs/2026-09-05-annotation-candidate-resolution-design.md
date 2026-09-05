@@ -35,3 +35,13 @@ content and may not contain phantom padding that changes measured placement.
 Every resolved annotation provides its candidate identity and a machine-recomputed
 fallback reason. A resolver cannot select a later candidate merely by supplying
 free-form metadata.
+
+## Ordinal colour inheritance
+
+`common:ordinal-marker` remains one appearance token. A relationship-owned
+marker inherits the effective relationship stroke as its circle background; a
+component-owned marker inherits the effective component fill. Its numeral uses
+the owner's readable foreground/text colour, rather than a fixed white
+foreground on a light component fill. Validation resolves direct attributes,
+inline style and `currentColor`, and rejects a background or foreground that
+does not match the owner's effective colours.
