@@ -482,6 +482,132 @@ describe('tools/rules-lint.mjs cross-layer checks', () => {
     },
   );
 
+  it.each([
+    ['accepts a valid', 'common.diamond.svg#diamond', '240,0 480,80 240,160 0,80', '', 'PASS'],
+    [
+      'rejects a wrong-fragment',
+      'common.diamond.svg#diamond-mirrored',
+      '240,0 480,80 240,160 0,80',
+      '',
+      'FAIL',
+    ],
+    ['rejects an invalid', 'common.diamond.svg#diamond', '240,0 460,80 240,160 0,80', '', 'FAIL'],
+    [
+      'rejects a missing-port',
+      'common.diamond.svg#diamond',
+      '240,0 480,80 240,160 0,80',
+      '<!-- omit left port -->',
+      'FAIL',
+    ],
+  ])(
+    '%s diamond rendered-token binding',
+    async (_name, svgRef, polygonPoints, portOverride, expected) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-diamond-token-'));
+      const svgPath = path.join(dir, 'final.svg');
+      const modelPath = path.join(dir, 'model.yaml');
+      const leftPort = portOverride || '<circle data-connection-port="left" cx="0" cy="80"/>';
+      fs.writeFileSync(
+        svgPath,
+        `<svg viewBox="0 0 480 160"><g data-component="decision" data-architecture-token="common:visual.diamond" data-svg-ref="${svgRef}"><polygon points="${polygonPoints}" fill="#fff" stroke="#000"/><path data-token-outline="true" data-outline-fillet="10" d="M240 0L480 80L240 160L0 80Z"/><rect data-content-box="true" x="140" y="40" width="200" height="80"/><circle data-connection-port="top" cx="240" cy="0"/><circle data-connection-port="right" cx="480" cy="80"/><circle data-connection-port="bottom" cx="240" cy="160"/>${leftPort}</g></svg>`,
+      );
+      fs.writeFileSync(
+        modelPath,
+        'components:\n  - id: decision\n    type: core:component.process\n    tokens: [{ token: common:visual.diamond }]\nrelationships: []\n',
+      );
+
+      const { reports } = await runJson([svgPath, '--model', modelPath]);
+      expect(reports[0].checks.find((c) => c.id === 'RENDERED_TOKEN_BINDING')).toEqual(
+        expect.objectContaining({ status: expected }),
+      );
+    },
+  );
+
+  it('rejects a diamond rendered-token binding missing from the model', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-diamond-token-model-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      '<svg><g data-component="decision" data-architecture-token="common:visual.diamond" data-svg-ref="common.diamond.svg#diamond"><polygon points="240,0 480,80 240,160 0,80" fill="#fff" stroke="#000"/><rect data-content-box="true" x="140" y="40" width="200" height="80"/><circle data-connection-port="top" cx="240" cy="0"/><circle data-connection-port="right" cx="480" cy="80"/><circle data-connection-port="bottom" cx="240" cy="160"/><circle data-connection-port="left" cx="0" cy="80"/></g></svg>',
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: decision\n    type: core:component.process\n    tokens: []\nrelationships: []\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'RENDERED_TOKEN_BINDING')).toEqual(
+      expect.objectContaining({ status: 'FAIL', message: expect.stringMatching(/neither/) }),
+    );
+  });
+
+  it('rejects a model-declared diamond token with no rendered binding', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-diamond-token-missing-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      '<svg><g data-component="decision"><rect x="0" y="0" width="100" height="50" fill="#fff" stroke="#000"/></g></svg>',
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: decision\n    type: core:component.process\n    tokens: [{ token: common:visual.diamond }]\nrelationships: []\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'RENDERED_TOKEN_BINDING')).toEqual(
+      expect.objectContaining({ status: 'FAIL', message: expect.stringMatching(/found 0/) }),
+    );
+  });
+
+  it.each([
+    ['uses diamond for an S-tier label', 79, 'common:visual.diamond', 'PASS'],
+    ['uses decision hexagon for an M-tier label', 104, 'common:visual.decision-hexagon', 'PASS'],
+    ['rejects diamond for an M-tier label', 104, 'common:visual.diamond', 'FAIL'],
+    ['rejects decision hexagon for an S-tier label', 79, 'common:visual.decision-hexagon', 'FAIL'],
+    ['rejects a label beyond the M tier', 201, 'common:visual.decision-hexagon', 'FAIL'],
+  ])('%s', async (_name, measuredWidth, token, expected) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-decision-selection-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    const diamond =
+      '<g data-component="decision" data-architecture-token="common:visual.diamond" data-svg-ref="common.diamond.svg#diamond"><polygon points="112,0 224,52 112,104 0,52" fill="#fff" stroke="transparent"/><path data-token-outline="true" data-outline-fillet="10" d="M112 0L224 52L112 104L0 52Z"/><rect data-content-box="true" x="64" y="32" width="96" height="40"/><circle data-connection-port="top" cx="112" cy="0"/><circle data-connection-port="right" cx="224" cy="52"/><circle data-connection-port="bottom" cx="112" cy="104"/><circle data-connection-port="left" cx="0" cy="52"/></g>';
+    const hexagon =
+      '<g data-component="decision" data-architecture-token="common:visual.decision-hexagon" data-svg-ref="common.decision-hexagon.svg#decision-hexagon"><polygon points="170,0 340,20 340,104 170,124 0,104 0,20" fill="#fff" stroke="transparent"/><path data-token-outline="true" data-outline-fillet="10" d="M170 0L340 20V104L170 124L0 104V20Z"/><rect data-content-box="true" x="70" y="22" width="200" height="80"/><circle data-connection-port="top" cx="170" cy="0"/><circle data-connection-port="right" cx="340" cy="62"/><circle data-connection-port="bottom" cx="170" cy="124"/><circle data-connection-port="left" cx="0" cy="62"/></g>';
+    fs.writeFileSync(svgPath, `<svg>${token.endsWith('diamond') ? diamond : hexagon}</svg>`);
+    fs.writeFileSync(
+      modelPath,
+      `components:\n  - id: decision\n    type: core:component.process\n    tokens: [{ token: ${token} }]\n    metadata: { flowShape: decision, measuredLabelWidth: ${measuredWidth} }\nrelationships: []\n`,
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'RENDERED_TOKEN_BINDING')).toEqual(
+      expect.objectContaining({ status: expected }),
+    );
+  });
+
+  it.each([
+    ['wrong fragment', 'common.decision-hexagon.svg#mirrored', '10'],
+    ['wrong outline fillet', 'common.decision-hexagon.svg#decision-hexagon', '8'],
+  ])('rejects a decision-hexagon %s', async (_name, svgRef, fillet) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-decision-hex-binding-'));
+    const svgPath = path.join(dir, 'final.svg');
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      svgPath,
+      `<svg><g data-component="decision" data-architecture-token="common:visual.decision-hexagon" data-svg-ref="${svgRef}"><polygon points="170,0 340,20 340,104 170,124 0,104 0,20" fill="#fff" stroke="transparent"/><path data-token-outline="true" data-outline-fillet="${fillet}" d="M170 0L340 20V104L170 124L0 104V20Z"/><rect data-content-box="true" x="70" y="22" width="200" height="80"/><circle data-connection-port="top" cx="170" cy="0"/><circle data-connection-port="right" cx="340" cy="62"/><circle data-connection-port="bottom" cx="170" cy="124"/><circle data-connection-port="left" cx="0" cy="62"/></g></svg>`,
+    );
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: decision\n    type: core:component.process\n    tokens: [{ token: common:visual.decision-hexagon }]\n    metadata: { flowShape: decision, measuredLabelWidth: 104 }\nrelationships: []\n',
+    );
+
+    const { reports } = await runJson([svgPath, '--model', modelPath]);
+    expect(reports[0].checks.find((c) => c.id === 'RENDERED_TOKEN_BINDING')).toEqual(
+      expect.objectContaining({ status: 'FAIL' }),
+    );
+  });
+
   it('exits 1 and names UNKNOWN_ICON_SYMBOL when view.yaml references an icon with no matching <symbol>', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-icon-'));
     const svgPath = path.join(dir, 'final.svg');
@@ -1273,6 +1399,34 @@ describe('tools/rules-lint.mjs cross-layer checks', () => {
     const { reports } = await runJson([svgPath, '--model', modelPath]);
     expect(reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_BINDING')).toEqual(
       expect.objectContaining({ status: 'PASS' }),
+    );
+  });
+
+  it('resolves a decision diamond cardinal vertex only through its declared connection port', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-lint-diamond-port-'));
+    const modelPath = path.join(dir, 'model.yaml');
+    fs.writeFileSync(
+      modelPath,
+      'components:\n  - id: source\n  - id: target\nrelationships:\n  - id: source-target\n    from: source\n    to: target\n',
+    );
+    const diamond = (rightPort: string) =>
+      `<svg viewBox="0 0 240 100"><g data-component="source"><polygon points="50,0 100,50 50,100 0,50" fill="#fff" stroke="#000"/><circle data-connection-port="top" cx="50" cy="0"/><circle data-connection-port="right" cx="${rightPort}" cy="50"/><circle data-connection-port="bottom" cx="50" cy="100"/><circle data-connection-port="left" cx="0" cy="50"/></g><rect x="180" y="30" width="50" height="40" fill="#fff" stroke="#000" data-component="target"/><g data-relationship="source-target"><path d="M100 50H180" marker-end="url(#arrow)"/></g></svg>`;
+
+    const validPath = path.join(dir, 'valid.svg');
+    fs.writeFileSync(validPath, diamond('100'));
+    const valid = await runJson([validPath, '--model', modelPath]);
+    expect(valid.reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_BINDING')).toEqual(
+      expect.objectContaining({ status: 'PASS' }),
+    );
+    expect(
+      valid.reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_MIDPOINT_PREFERENCE'),
+    ).toEqual(expect.objectContaining({ status: 'PASS' }));
+
+    const invalidPath = path.join(dir, 'invalid.svg');
+    fs.writeFileSync(invalidPath, diamond('90'));
+    const invalid = await runJson([invalidPath, '--model', modelPath]);
+    expect(invalid.reports[0].checks.find((c) => c.id === 'RELATIONSHIP_ENDPOINT_BINDING')).toEqual(
+      expect.objectContaining({ status: 'FAIL' }),
     );
   });
 

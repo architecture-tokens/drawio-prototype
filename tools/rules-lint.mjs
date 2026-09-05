@@ -246,6 +246,12 @@ function isInsideDefsOrMarker(node) {
   return false;
 }
 
+function ancestorWithAttr(node, attribute) {
+  for (let current = node; current; current = current.parent)
+    if (current.attrs?.[attribute] !== undefined) return current;
+  return null;
+}
+
 function getEffectiveAttr(node, name) {
   for (let n = node; n; n = n.parent) {
     if (n.attrs && n.attrs[name] !== undefined) return n.attrs[name];
@@ -593,6 +599,7 @@ function checkRule3a(root) {
   const mixedElementOffenders = [];
   for (const p of collectAll(root, 'path')) {
     if (isInsideDefsOrMarker(p)) continue;
+    if (ancestorWithAttr(p, 'data-component')) continue;
     const classified = classifyConnectorPathSegments(tokenizePathD(p.attrs.d));
     if (!classified) continue; // not a connector shape this heuristic understands
     const { sharpBends, roundedBends, radii, bends } = classified;
@@ -762,14 +769,14 @@ function pathStraightSegments(node) {
 function collectConnectorSegments(root) {
   const segments = [];
   for (const node of collectAll(root, 'line')) {
-    if (isInsideDefsOrMarker(node)) continue;
+    if (isInsideDefsOrMarker(node) || ancestorWithAttr(node, 'data-component')) continue;
     const values = ['x1', 'y1', 'x2', 'y2'].map((name) => num(node.attrs[name]));
     if (values.some((value) => value === undefined)) continue;
     const item = segment(values.slice(0, 2), values.slice(2), node, relationshipOwner(node));
     if (item) segments.push(item);
   }
   for (const node of collectAll(root, 'polyline')) {
-    if (isInsideDefsOrMarker(node)) continue;
+    if (isInsideDefsOrMarker(node) || ancestorWithAttr(node, 'data-component')) continue;
     const points = parsePoints(node.attrs.points);
     for (let index = 0; index + 1 < points.length; index += 1) {
       const item = segment(points[index], points[index + 1], node, relationshipOwner(node));
@@ -777,7 +784,7 @@ function collectConnectorSegments(root) {
     }
   }
   for (const node of collectAll(root, 'path')) {
-    if (isInsideDefsOrMarker(node)) continue;
+    if (isInsideDefsOrMarker(node) || ancestorWithAttr(node, 'data-component')) continue;
     segments.push(...pathStraightSegments(node));
   }
   return segments;
@@ -1059,7 +1066,23 @@ function pathBBox(d) {
 
 function componentBoundaries(root) {
   const candidates = new Map();
-  function addCandidate(id, node, box, outline = null) {
+  function declaredConnectionPorts(owner) {
+    return collectAll(owner, 'circle')
+      .filter((node) =>
+        ['top', 'right', 'bottom', 'left'].includes(node.attrs['data-connection-port']),
+      )
+      .map((node) => {
+        const cx = num(node.attrs.cx);
+        const cy = num(node.attrs.cy);
+        if (!Number.isFinite(cx) || !Number.isFinite(cy)) return null;
+        return {
+          side: node.attrs['data-connection-port'],
+          point: transformPoint([cx, cy], nodeTransform(node)),
+        };
+      })
+      .filter(Boolean);
+  }
+  function addCandidate(id, node, box, outline = null, owner = node) {
     const matrix = nodeTransform(node);
     const corners = (
       outline ?? [
@@ -1071,7 +1094,12 @@ function componentBoundaries(root) {
     ).map((point) => transformPoint(point, matrix));
     if (!candidates.has(id)) candidates.set(id, []);
     if (candidates.get(id).some((candidate) => candidate.node === node)) return;
-    candidates.get(id).push({ node, corners, area: Math.abs((box.x2 - box.x) * (box.y2 - box.y)) });
+    candidates.get(id).push({
+      node,
+      corners,
+      ports: declaredConnectionPorts(owner),
+      area: Math.abs((box.x2 - box.x) * (box.y2 - box.y)),
+    });
   }
   for (const node of [
     ...collectAll(root, 'rect'),
@@ -1093,7 +1121,7 @@ function componentBoundaries(root) {
       (node.tag === 'path' && node.attrs.fill === 'none')
     )
       continue;
-    addCandidate(id, node, box, polygonPoints.length ? polygonPoints : null);
+    addCandidate(id, node, box, polygonPoints.length ? polygonPoints : null, owner);
   }
   // Some generators tag an inner icon/card rect but draw the actual component
   // boundary as an untagged sibling in a one-component wrapper group. Treat
@@ -1146,7 +1174,16 @@ function vectorLength(value) {
   return Math.hypot(value[0], value[1]);
 }
 
-function pointOnBoundary(point, corners) {
+function pointOnBoundary(point, corners, ports = []) {
+  const port = ports.find(
+    (candidate) => vectorLength(vector(candidate.point, point)) <= TOPOLOGY_EPS,
+  );
+  if (port) {
+    const [x, y] = port.point;
+    return ['top', 'bottom'].includes(port.side)
+      ? { a: [x - 1, y], b: [x + 1, y], edge: [2, 0], port: port.side }
+      : { a: [x, y - 1], b: [x, y + 1], edge: [0, 2], port: port.side };
+  }
   const sides = [];
   for (let index = 0; index < corners.length; index += 1) {
     const a = corners[index];
@@ -1829,13 +1866,13 @@ function connectorNodesWithin(anchor) {
 function endpointProblem(kind, relationship, expected, endpoint, boundary, adjacent, boundaries) {
   if (!boundary)
     return `${kind}_COMPONENT_BOUNDARY_UNRESOLVABLE: relationship "${relationship}" ${kind.toLowerCase()} component "${expected}" has no unique rendered data-component rect`;
-  const ownSide = pointOnBoundary(endpoint, boundary.corners);
+  const ownSide = pointOnBoundary(endpoint, boundary.corners, boundary.ports);
   if (!ownSide) {
     if (pointStrictlyInside(endpoint, boundary.corners))
       return `${kind}_ENDPOINT_INSIDE_COMPONENT: relationship "${relationship}" ${kind.toLowerCase()} endpoint is inside declared component "${expected}"`;
     const wrong = [...boundaries.entries()].find(
       ([id, boxes]) =>
-        id !== expected && boxes.some((box) => pointOnBoundary(endpoint, box.corners)),
+        id !== expected && boxes.some((box) => pointOnBoundary(endpoint, box.corners, box.ports)),
     );
     if (wrong)
       return `${kind}_ENDPOINT_WRONG_COMPONENT: relationship "${relationship}" ${kind.toLowerCase()} endpoint touches component "${wrong[0]}", not declared "${expected}"`;
@@ -1988,8 +2025,12 @@ function checkRelationshipEndpointMidpointPreference(root, model) {
       unresolved.push(id);
       continue;
     }
-    const sourceSide = pointOnBoundary(route[0].start, sourceBoxes[0].corners);
-    const targetSide = pointOnBoundary(route[0].end, targetBoxes[0].corners);
+    const sourceSide = pointOnBoundary(
+      route[0].start,
+      sourceBoxes[0].corners,
+      sourceBoxes[0].ports,
+    );
+    const targetSide = pointOnBoundary(route[0].end, targetBoxes[0].corners, targetBoxes[0].ports);
     if (!sourceSide || !targetSide) {
       unresolved.push(id);
       continue;
@@ -2063,8 +2104,8 @@ function checkRelationshipEndpointMidpointPreference(root, model) {
         [targetMidpointCandidate, targetMidpoint],
       ]) {
         if (
-          !pointOnBoundary(end, targetBoxes[0].corners) &&
-          !pointOnBoundary(start, sourceBoxes[0].corners)
+          !pointOnBoundary(end, targetBoxes[0].corners, targetBoxes[0].ports) &&
+          !pointOnBoundary(start, sourceBoxes[0].corners, sourceBoxes[0].ports)
         )
           continue;
         if (!directCandidateBlocked(start, end))
@@ -3714,6 +3755,176 @@ function checkRenderedTokenBinding(root, model) {
     return null;
   }
 
+  function diamondGeometryProblem(binding) {
+    if (binding.attrs['data-svg-ref'] !== 'common.diamond.svg#diamond')
+      return 'needs data-svg-ref="common.diamond.svg#diamond"';
+    const polygons = [binding, ...collectAll(binding, 'polygon')].filter(
+      (node) => node.tag === 'polygon',
+    );
+    if (polygons.length !== 1) return 'needs exactly one polygon outline';
+    const points = parsePoints(polygons[0].attrs.points).map((point) =>
+      transformPoint(point, nodeTransform(polygons[0])),
+    );
+    if (points.length !== 4) return 'needs a four-corner polygon outline';
+    const box = boundsFromCorners(points);
+    const center = [(box.x + box.x2) / 2, (box.y + box.y2) / 2];
+    if (box.x2 - box.x <= box.y2 - box.y + TOPOLOGY_EPS)
+      return 'needs the standard landscape decision-diamond outline';
+    const expectedPorts = new Map([
+      ['top', [center[0], box.y]],
+      ['right', [box.x2, center[1]]],
+      ['bottom', [center[0], box.y2]],
+      ['left', [box.x, center[1]]],
+    ]);
+    const remaining = [...points];
+    for (const [side, expected] of expectedPorts) {
+      const index = remaining.findIndex(
+        (point) => vectorLength(vector(point, expected)) <= TOPOLOGY_EPS,
+      );
+      if (index < 0) return `needs one ${side} cardinal outline vertex`;
+      remaining.splice(index, 1);
+    }
+    const portNodes = collectAll(binding, 'circle').filter(
+      (node) => node.attrs['data-connection-port'] !== undefined,
+    );
+    if (portNodes.length !== 4) return 'needs exactly four declared cardinal connection ports';
+    for (const [side, expected] of expectedPorts) {
+      const matches = portNodes.filter((node) => {
+        if (node.attrs['data-connection-port'] !== side) return false;
+        const cx = num(node.attrs.cx);
+        const cy = num(node.attrs.cy);
+        if (!Number.isFinite(cx) || !Number.isFinite(cy)) return false;
+        return (
+          vectorLength(vector(transformPoint([cx, cy], nodeTransform(node)), expected)) <=
+          TOPOLOGY_EPS
+        );
+      });
+      if (matches.length !== 1) return `needs one ${side} connection port on its cardinal vertex`;
+    }
+    const contentBoxes = collectAll(binding, 'rect').filter(
+      (node) => node.attrs['data-content-box'] === 'true',
+    );
+    if (contentBoxes.length !== 1) return 'needs exactly one explicit rectangular content box';
+    const contentBox = transformedRectBBox(contentBoxes[0]);
+    if (!contentBox) return 'has an invalid rectangular content box';
+    const contentCorners = [
+      [contentBox.x, contentBox.y],
+      [contentBox.x2, contentBox.y],
+      [contentBox.x2, contentBox.y2],
+      [contentBox.x, contentBox.y2],
+    ];
+    if (!contentCorners.every((point) => pointStrictlyInside(point, points)))
+      return 'content box must stay strictly inside the diamond outline';
+    const outlines = collectAll(binding, 'path').filter(
+      (node) => node.attrs['data-token-outline'] === 'true',
+    );
+    if (
+      outlines.length !== 1 ||
+      Math.abs(num(outlines[0].attrs['data-outline-fillet']) - 10) > TOPOLOGY_EPS
+    )
+      return 'needs one visible token outline with the controlled 10-unit fillet';
+    return null;
+  }
+
+  function decisionHexagonGeometryProblem(binding) {
+    if (binding.attrs['data-svg-ref'] !== 'common.decision-hexagon.svg#decision-hexagon')
+      return 'needs data-svg-ref="common.decision-hexagon.svg#decision-hexagon"';
+    const polygons = [binding, ...collectAll(binding, 'polygon')].filter(
+      (node) => node.tag === 'polygon',
+    );
+    if (polygons.length !== 1) return 'needs exactly one six-corner polygon boundary';
+    const points = parsePoints(polygons[0].attrs.points).map((point) =>
+      transformPoint(point, nodeTransform(polygons[0])),
+    );
+    if (points.length !== 6) return 'needs a six-corner polygon boundary';
+    const box = boundsFromCorners(points);
+    const center = [(box.x + box.x2) / 2, (box.y + box.y2) / 2];
+    const top = points.filter((point) => Math.abs(point[1] - box.y) <= TOPOLOGY_EPS);
+    const bottom = points.filter((point) => Math.abs(point[1] - box.y2) <= TOPOLOGY_EPS);
+    const left = points.filter((point) => Math.abs(point[0] - box.x) <= TOPOLOGY_EPS);
+    const right = points.filter((point) => Math.abs(point[0] - box.x2) <= TOPOLOGY_EPS);
+    if (
+      top.length !== 1 ||
+      bottom.length !== 1 ||
+      left.length !== 2 ||
+      right.length !== 2 ||
+      Math.abs(top[0][0] - center[0]) > TOPOLOGY_EPS ||
+      Math.abs(bottom[0][0] - center[0]) > TOPOLOGY_EPS ||
+      !left.some((point) => point[1] < center[1]) ||
+      !left.some((point) => point[1] > center[1]) ||
+      !right.some((point) => point[1] < center[1]) ||
+      !right.some((point) => point[1] > center[1])
+    )
+      return 'needs top/bottom points and horizontally expanded vertical sides';
+    const expectedPorts = new Map([
+      ['top', [center[0], box.y]],
+      ['right', [box.x2, center[1]]],
+      ['bottom', [center[0], box.y2]],
+      ['left', [box.x, center[1]]],
+    ]);
+    const portNodes = collectAll(binding, 'circle').filter(
+      (node) => node.attrs['data-connection-port'] !== undefined,
+    );
+    if (portNodes.length !== 4) return 'needs exactly four declared cardinal connection ports';
+    for (const [side, expected] of expectedPorts) {
+      const matches = portNodes.filter((node) => {
+        if (node.attrs['data-connection-port'] !== side) return false;
+        const cx = num(node.attrs.cx);
+        const cy = num(node.attrs.cy);
+        return (
+          Number.isFinite(cx) &&
+          Number.isFinite(cy) &&
+          vectorLength(vector(transformPoint([cx, cy], nodeTransform(node)), expected)) <=
+            TOPOLOGY_EPS
+        );
+      });
+      if (matches.length !== 1) return `needs one ${side} connection port at the cardinal point`;
+    }
+    const contentBoxes = collectAll(binding, 'rect').filter(
+      (node) => node.attrs['data-content-box'] === 'true',
+    );
+    if (contentBoxes.length !== 1) return 'needs exactly one explicit rectangular content box';
+    const contentBox = transformedRectBBox(contentBoxes[0]);
+    if (!contentBox) return 'has an invalid rectangular content box';
+    const contentCorners = [
+      [contentBox.x, contentBox.y],
+      [contentBox.x2, contentBox.y],
+      [contentBox.x2, contentBox.y2],
+      [contentBox.x, contentBox.y2],
+    ];
+    if (!contentCorners.every((point) => pointStrictlyInside(point, points)))
+      return 'content box must stay strictly inside the decision-hexagon boundary';
+    const outlines = collectAll(binding, 'path').filter(
+      (node) => node.attrs['data-token-outline'] === 'true',
+    );
+    if (
+      outlines.length !== 1 ||
+      Math.abs(num(outlines[0].attrs['data-outline-fillet']) - 10) > TOPOLOGY_EPS
+    )
+      return 'needs one visible token outline with the controlled 10-unit fillet';
+    return null;
+  }
+
+  for (const [componentId, component] of components) {
+    const requiredTokens = (component.tokens ?? [])
+      .map((application) => application?.token)
+      .filter((token) =>
+        ['common:visual.diamond', 'common:visual.decision-hexagon'].includes(token),
+      );
+    if (!requiredTokens.length) continue;
+    const anchors = renderedComponents.get(componentId) ?? [];
+    const bindings = anchors.length === 1 ? bindingsWithin(anchors[0]) : [];
+    for (const token of requiredTokens) {
+      const count = bindings.filter(
+        (binding) => binding.attrs['data-architecture-token'] === token,
+      ).length;
+      if (count !== 1)
+        problems.push(
+          `component "${componentId}" token "${token}" needs exactly one rendered binding (found ${count})`,
+        );
+    }
+  }
+
   for (const [componentId, anchors] of renderedComponents) {
     const component = components.get(componentId);
     if (!component) continue; // UNTRACEABLE_VISUAL reports this more directly.
@@ -3737,6 +3948,33 @@ function checkRenderedTokenBinding(root, model) {
           const orientationProblem = parallelogramOrientationProblem(binding);
           if (orientationProblem)
             problems.push(`component "${componentId}" token "${token}" ${orientationProblem}`);
+        }
+        if (token === 'common:visual.diamond') {
+          const geometryProblem = diamondGeometryProblem(binding);
+          if (geometryProblem)
+            problems.push(`component "${componentId}" token "${token}" ${geometryProblem}`);
+        }
+        if (token === 'common:visual.decision-hexagon') {
+          const geometryProblem = decisionHexagonGeometryProblem(binding);
+          if (geometryProblem)
+            problems.push(`component "${componentId}" token "${token}" ${geometryProblem}`);
+        }
+        const measuredLabelWidth = Number(component.metadata?.measuredLabelWidth);
+        if (component.metadata?.flowShape === 'decision' && Number.isFinite(measuredLabelWidth)) {
+          const expectedToken =
+            measuredLabelWidth <= 96
+              ? 'common:visual.diamond'
+              : measuredLabelWidth <= 200
+                ? 'common:visual.decision-hexagon'
+                : null;
+          if (!expectedToken)
+            problems.push(
+              `component "${componentId}" decision label width ${round(measuredLabelWidth)} exceeds the M-tier 200-unit content box`,
+            );
+          else if (token !== expectedToken)
+            problems.push(
+              `component "${componentId}" decision label width ${round(measuredLabelWidth)} requires "${expectedToken}", not "${token}"`,
+            );
         }
       }
     }
